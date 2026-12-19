@@ -16,7 +16,12 @@ pipeline {
           set -eu
           terraform -chdir=infra init -backend=false -input=false -lockfile=readonly
           for pass in 1 2; do
-            python3 tests/check.py
+            if [ -n "${TOOPLATE_CACHE_DIR:-}" ]; then
+              python3 tests/check.py "$TOOPLATE_CACHE_DIR"
+            else
+              python3 tests/check.py
+            fi
+            python3 -m unittest discover -s tests -p 'test_*.py'
             terraform -chdir=infra fmt -check
             terraform -chdir=infra validate
             terraform -chdir=infra test
@@ -43,6 +48,35 @@ pipeline {
         input message: 'Review replacements, cost, identities and backup status before applying', submitter: 'migration-approvers'
         timeout(time: 8, unit: 'HOURS') {
           sh 'terraform -chdir=infra apply -input=false approved.tfplan'
+        }
+      }
+    }
+    stage('Verify deployed applications') {
+      when { expression { params.MODE == 'APPLY' } }
+      steps {
+        timeout(time: 30, unit: 'MINUTES') {
+          sh '''
+            set -eu
+            check_endpoint() {
+              endpoint="$1"
+              attempt=1
+              while [ "$attempt" -le 20 ]; do
+                if python3 tests/smoke.py "$endpoint" && python3 tests/smoke.py "$endpoint"; then
+                  return 0
+                fi
+                attempt=$((attempt + 1))
+                sleep 30
+              done
+              return 1
+            }
+            if [ "$(terraform -chdir=infra output -json azure_backends_registered)" = true ]; then
+              check_endpoint "http://$(terraform -chdir=infra output -raw gateway)"
+              echo "AWS may be quiesced after migration; verify rollback health separately."
+            else
+              check_endpoint "http://$(terraform -chdir=infra output -raw alb)"
+              echo "Azure gateway test deferred until both migrated VMs are registered."
+            fi
+          '''
         }
       }
     }

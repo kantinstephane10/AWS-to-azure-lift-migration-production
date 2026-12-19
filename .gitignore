@@ -8,3 +8,5 @@
 *.zip
 .env*
 crash.log
+
+__pycache__/

@@ -1,5 +1,3 @@
-variable "vault_certificate_uri" { type = string }
-variable "vault_id" { type = string }
 variable "sql_password" {
   type      = string
   sensitive = true
@@ -27,11 +25,12 @@ resource "azurerm_virtual_network" "target" {
   address_space       = ["10.20.0.0/16"]
 }
 resource "azurerm_subnet" "target" {
-  for_each             = local.subnets
-  name                 = each.key
-  resource_group_name  = local.base.name
-  virtual_network_name = azurerm_virtual_network.target.name
-  address_prefixes     = ["10.20.${each.value}"]
+  for_each                        = local.subnets
+  name                            = each.key
+  resource_group_name             = local.base.name
+  virtual_network_name            = azurerm_virtual_network.target.name
+  address_prefixes                = ["10.20.${each.value}"]
+  default_outbound_access_enabled = !contains(["web", "management"], each.key)
   dynamic "delegation" {
     for_each = each.key == "sql" ? [1] : []
     content {
@@ -84,7 +83,7 @@ resource "azurerm_network_security_group" "tier" {
   location            = local.base.location
 }
 resource "azurerm_network_security_rule" "allow" {
-  for_each                    = { iis = ["web", "10.20.1.0/24", "8441-8443", 100], admin = ["web", "10.20.41.0/26", "3389", 110], mgmt = ["management", "10.20.41.0/26", "3389", 100], db = ["sql", "10.20.11.0/24", "1433", 300], ssms = ["sql", "10.20.61.0/24", "1433", 310], deny = ["web", "*", "*", 4000], denyadmin = ["management", "*", "*", 4000] }
+  for_each                    = { iis = ["web", "10.20.1.0/24", "8081-8083", 100], admin = ["web", "10.20.41.0/26", "3389", 110], mgmt = ["management", "10.20.41.0/26", "3389", 100], db = ["sql", "10.20.11.0/24", "1433", 300], ssms = ["sql", "10.20.61.0/24", "1433", 310], deny = ["web", "*", "*", 4000], denyadmin = ["management", "*", "*", 4000] }
   name                        = each.key
   resource_group_name         = local.base.name
   network_security_group_name = azurerm_network_security_group.tier[each.value[0]].name
@@ -127,17 +126,6 @@ resource "azurerm_mssql_managed_instance" "sql" {
   depends_on                   = [azurerm_subnet_route_table_association.sql, azurerm_subnet_network_security_group_association.tier, azurerm_network_security_rule.allow]
   lifecycle { prevent_destroy = true }
 }
-resource "azurerm_user_assigned_identity" "edge" {
-  name                = "gateway-cert"
-  resource_group_name = local.base.name
-  location            = local.base.location
-}
-resource "azurerm_role_assignment" "cert" {
-  scope                            = var.vault_id
-  principal_id                     = azurerm_user_assigned_identity.edge.principal_id
-  role_definition_name             = "Key Vault Secrets User"
-  skip_service_principal_aad_check = true
-}
 resource "azurerm_application_gateway" "edge" {
   name                = "agw-prod"
   resource_group_name = local.base.name
@@ -156,14 +144,6 @@ resource "azurerm_application_gateway" "edge" {
     firewall_mode    = "Prevention"
     rule_set_version = "3.2"
   }
-  identity {
-    type         = "UserAssigned"
-    identity_ids = [azurerm_user_assigned_identity.edge.id]
-  }
-  ssl_certificate {
-    name                = "tls"
-    key_vault_secret_id = var.vault_certificate_uri
-  }
   gateway_ip_configuration {
     name      = "gw"
     subnet_id = azurerm_subnet.target["gateway"].id
@@ -173,8 +153,8 @@ resource "azurerm_application_gateway" "edge" {
     public_ip_address_id = azurerm_public_ip.edge["gateway"].id
   }
   frontend_port {
-    name = "https"
-    port = 443
+    name = "http"
+    port = 80
   }
   backend_address_pool {
     name         = "private"
@@ -184,9 +164,9 @@ resource "azurerm_application_gateway" "edge" {
     for_each = local.apps
     content {
       name                = probe.key
-      host                = "${probe.key}.${var.domain}"
-      protocol            = "Https"
-      path                = "/health.html"
+      host                = "127.0.0.1"
+      protocol            = "Http"
+      path                = "/${probe.key}/health.html"
       interval            = 30
       timeout             = 10
       unhealthy_threshold = 3
@@ -197,37 +177,45 @@ resource "azurerm_application_gateway" "edge" {
     for_each = local.apps
     content {
       name                  = backend_http_settings.key
-      host_name             = "${backend_http_settings.key}.${var.domain}"
       probe_name            = backend_http_settings.key
       port                  = backend_http_settings.value
-      protocol              = "Https"
+      protocol              = "Http"
       cookie_based_affinity = "Disabled"
       request_timeout       = 30
     }
   }
-  dynamic "http_listener" {
-    for_each = local.apps
-    content {
-      name                           = http_listener.key
-      host_name                      = "${http_listener.key}.${var.domain}"
-      require_sni                    = true
-      protocol                       = "Https"
-      ssl_certificate_name           = "tls"
-      frontend_ip_configuration_name = "public"
-      frontend_port_name             = "https"
+  http_listener {
+    name                           = "http"
+    protocol                       = "Http"
+    frontend_ip_configuration_name = "public"
+    frontend_port_name             = "http"
+  }
+  request_routing_rule {
+    name               = "apps"
+    priority           = 100
+    rule_type          = "PathBasedRouting"
+    http_listener_name = "http"
+    url_path_map_name  = "apps"
+  }
+  url_path_map {
+    name                               = "apps"
+    default_backend_address_pool_name  = "private"
+    default_backend_http_settings_name = "app1"
+    dynamic "path_rule" {
+      for_each = local.apps
+      content {
+        name                       = path_rule.key
+        paths                      = ["/${path_rule.key}", "/${path_rule.key}/*"]
+        backend_address_pool_name  = "private"
+        backend_http_settings_name = path_rule.key
+      }
     }
   }
-  dynamic "request_routing_rule" {
-    for_each = local.apps
-    content {
-      name                       = request_routing_rule.key
-      priority                   = request_routing_rule.value-8400
-      rule_type                  = "Basic"
-      http_listener_name         = request_routing_rule.key
-      backend_address_pool_name  = "private"
-      backend_http_settings_name = request_routing_rule.key
-    }
-  }
-  depends_on = [azurerm_role_assignment.cert]
 }
 output "gateway" { value = azurerm_public_ip.edge["gateway"].ip_address }
+output "azure_app_urls" {
+  value = { for name, port in local.apps : name => "http://${azurerm_public_ip.edge["gateway"].ip_address}/${name}/" }
+}
+output "azure_backends_registered" {
+  value = length(var.backends) == 2
+}

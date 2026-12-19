@@ -1,34 +1,72 @@
 <powershell>
 $ErrorActionPreference = 'Stop'
-Install-WindowsFeature Web-Server,Web-Asp-Net45,Web-Mgmt-Console
+$features = Install-WindowsFeature Web-Server,Web-Static-Content,Web-Default-Doc,Web-Asp-Net45,Web-Mgmt-Console
+if (!$features.Success) { throw 'IIS installation failed' }
 Import-Module WebAdministration
-$secret = (Get-SECSecretValue -SecretId '__ARN__' -Region us-east-1).SecretString | ConvertFrom-Json
-$cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2
-$cert.Import([Convert]::FromBase64String($secret.pfx),[string]$secret.password,18)
-if (!$cert.HasPrivateKey) { throw 'Missing private key' }
-$store = New-Object System.Security.Cryptography.X509Certificates.X509Store('My','LocalMachine')
-$store.Open('ReadWrite')
-$store.Add($cert)
-$store.Close()
 $hashes = @'
 __HASHES__
 '@
-$ports = @{'2165_neon_carbon'=8441;'2162_stackcraft'=8442;'2164_compass'=8443}
+$sites = @{
+  '2165_neon_carbon' = @{ App = 'app1'; Port = 8081 }
+  '2162_stackcraft' = @{ App = 'app2'; Port = 8082 }
+  '2164_compass' = @{ App = 'app3'; Port = 8083 }
+}
+$landing = @'
+<!doctype html><html lang="en"><head><meta charset="utf-8"><title>AWS to Azure migration lab</title></head><body><h1>Application migration lab</h1><p>Static HTTP demonstration only. Do not submit sensitive data.</p><ul><li><a href="/app1/">Neon Carbon</a></li><li><a href="/app2/">StackCraft</a></li><li><a href="/app3/">Compass Travel</a></li></ul></body></html>
+'@
 foreach ($line in ($hashes.Trim() -split '\r?\n')) {
   $hash,$zip = $line.Trim() -split '\s+'
   $name = $zip.Replace('.zip','')
-  $port = $ports[$name]
+  if (!$sites.ContainsKey($name)) { throw "Unknown site: $name" }
+  $app = $sites[$name].App
+  $port = $sites[$name].Port
   $path = Join-Path $env:TEMP $zip
-  Invoke-WebRequest -UseBasicParsing "https://www.tooplate.com/zip-templates/$zip" -OutFile $path
-  if ((Get-FileHash $path).Hash -ne $hash) { throw 'Unexpected archive' }
-  Expand-Archive $path C:\WebApps -Force
-  $root = "C:\WebApps\$name"
-  if (!(Test-Path "$root\index.html")) { throw 'Missing site' }
-  Set-Content "$root\health.html" 'OK' -Encoding ASCII
-  New-WebAppPool $name
-  New-Website -Name $name -Port $port -Ssl -PhysicalPath $root -ApplicationPool $name
-  (Get-WebBinding -Name $name -Protocol https).AddSslCertificate($cert.Thumbprint,'My')
+  $stage = Join-Path $env:TEMP ([guid]::NewGuid().ToString())
+  $root = "C:\WebApps\$app-site"
+  $appRoot = Join-Path $root $app
+  try {
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+      try {
+        Invoke-WebRequest -UseBasicParsing "https://www.tooplate.com/zip-templates/$zip" -OutFile $path -TimeoutSec 120
+        if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Unexpected archive: $zip" }
+        break
+      } catch {
+        if ($attempt -eq 5) { throw }
+        Start-Sleep -Seconds (15 * $attempt)
+      }
+    }
+    Expand-Archive $path $stage -Force
+    $extracted = Join-Path $stage $name
+    if (!(Test-Path "$extracted\index.html")) { throw "Missing site: $name" }
+    New-Item -ItemType Directory -Path $appRoot -Force | Out-Null
+    Copy-Item "$extracted\*" $appRoot -Recurse -Force
+    # Preserve the full URL prefix on disk; HTML/CSS/JS relative references need no rewrite.
+    # Remove the Cloudflare-only email link and disable demo data entry over cleartext HTTP.
+    $index = Join-Path $appRoot 'index.html'
+    $html = [System.IO.File]::ReadAllText($index)
+    $html = $html -replace '<body>', "<body data-migration-app=`"$app`">"
+    $html = $html -replace 'href="/cdn-cgi/l/email-protection[^"]*"', 'href="#contact"'
+    $html = $html -replace '<span class="__cf_email__"[^>]*>.*?</span>', '<span>Demo contact - no email configured</span>'
+    $html = $html -replace '<(input|textarea)(?=\s|>)', '<$1 disabled'
+    $html = $html -replace '<button class="btn-submit" type="button">Send Message</button>', '<button class="btn-submit" type="button" disabled>Demo only</button>'
+    $html = $html -replace '<button type="button">Join</button>', '<button type="button" disabled>Demo only</button>'
+    [System.IO.File]::WriteAllText($index, $html, [System.Text.UTF8Encoding]::new($false))
+    Set-Content "$appRoot\health.html" "OK $app" -Encoding ASCII
+    Set-Content "$root\index.html" $landing -Encoding UTF8
+    if (!(Test-Path "IIS:\AppPools\$app")) { New-WebAppPool $app | Out-Null }
+    & icacls.exe $root /grant '*S-1-5-17:(OI)(CI)(RX)' "IIS AppPool\${app}:(OI)(CI)(RX)" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "ACL setup failed: $app" }
+    if (!(Test-Path "IIS:\Sites\$app")) {
+      New-Website -Name $app -Port $port -PhysicalPath $root -ApplicationPool $app | Out-Null
+    }
+    if ((Get-Website -Name $app).State -ne 'Started') { Start-Website -Name $app }
+    $health = Invoke-WebRequest -UseBasicParsing "http://localhost:$port/$app/health.html"
+    if ($health.StatusCode -ne 200 -or $health.Content.Trim() -ne "OK $app") { throw "Health check failed: $app" }
+  } finally {
+    Remove-Item $path,$stage -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
-Stop-Website 'Default Web Site'
-New-NetFirewallRule -DisplayName 'Gateway HTTPS' -Direction Inbound -Protocol TCP -LocalPort 8441-8443 -RemoteAddress 10.10.1.0/24,10.10.2.0/24,10.20.1.0/24 -Action Allow
+if ((Get-Website -Name 'Default Web Site').State -eq 'Started') { Stop-Website 'Default Web Site' }
+Get-NetFirewallRule -DisplayName 'Gateway HTTP lab' -ErrorAction SilentlyContinue | Remove-NetFirewallRule
+New-NetFirewallRule -DisplayName 'Gateway HTTP lab' -Direction Inbound -Protocol TCP -LocalPort 8081-8083 -RemoteAddress 10.10.1.0/24,10.10.2.0/24,10.20.1.0/24 -Action Allow
 </powershell>

@@ -1,15 +1,12 @@
-variable "domain" { type = string }
-variable "acm_arn" { type = string }
 variable "key_name" { type = string }
 variable "ami" { type = string }
 variable "prefix" { type = string }
-variable "pfx_secret_arn" { type = string }
 variable "appliances" {
   type    = bool
   default = false
 }
 locals {
-  apps  = { app1 = 8441, app2 = 8442, app3 = 8443 }
+  apps  = { app1 = 8081, app2 = 8082, app3 = 8083 }
   nets  = { public0 = 1, public1 = 2, web0 = 11, web1 = 12, db0 = 21, db1 = 22, migration0 = 31 }
   zones = ["us-east-1a", "us-east-1b"]
 }
@@ -73,18 +70,18 @@ resource "aws_vpc_security_group_ingress_rule" "internet" {
   security_group_id = aws_security_group.sg["alb"].id
   cidr_ipv4         = "0.0.0.0/0"
   ip_protocol       = "tcp"
-  from_port         = 443
-  to_port           = 443
+  from_port         = 80
+  to_port           = 80
 }
 resource "aws_vpc_security_group_egress_rule" "alb" {
   security_group_id            = aws_security_group.sg["alb"].id
   referenced_security_group_id = aws_security_group.sg["web"].id
   ip_protocol                  = "tcp"
-  from_port                    = 8441
-  to_port                      = 8443
+  from_port                    = 8081
+  to_port                      = 8083
 }
 resource "aws_vpc_security_group_ingress_rule" "internal" {
-  for_each                     = merge({ iis = ["web", "alb", 8441, 8443], sql = ["db", "web", 1433, 1433] }, var.appliances ? { control = ["replica", "web", 443, 443], data = ["replica", "web", 9443, 9443], inventory = ["web", "discovery", 5985, 5985] } : {})
+  for_each                     = merge({ iis = ["web", "alb", 8081, 8083], sql = ["db", "web", 1433, 1433] }, var.appliances ? { control = ["replica", "web", 443, 443], data = ["replica", "web", 9443, 9443], inventory = ["web", "discovery", 5985, 5985] } : {})
   security_group_id            = aws_security_group.sg[each.value[0]].id
   referenced_security_group_id = aws_security_group.sg[each.value[1]].id
   ip_protocol                  = "tcp"
@@ -98,10 +95,6 @@ resource "aws_iam_role" "ssm" {
 resource "aws_iam_role_policy_attachment" "ssm" {
   role       = aws_iam_role.ssm.name
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
-}
-resource "aws_iam_role_policy" "cert" {
-  role   = aws_iam_role.ssm.id
-  policy = jsonencode({ Version = "2012-10-17", Statement = [{ Effect = "Allow", Action = "secretsmanager:GetSecretValue", Resource = var.pfx_secret_arn }] })
 }
 resource "aws_iam_instance_profile" "ssm" { role = aws_iam_role.ssm.name }
 resource "aws_instance" "windows" {
@@ -128,9 +121,9 @@ resource "aws_instance" "windows" {
       volume_type = "gp3"
     }
   }
-  user_data  = startswith(each.key, "web") ? replace(replace(file("${path.module}/../apps/install.ps1"), "__ARN__", var.pfx_secret_arn), "__HASHES__", file("${path.module}/../apps/SHA256SUMS")) : null
+  user_data  = startswith(each.key, "web") ? replace(file("${path.module}/../apps/install.ps1"), "__HASHES__", file("${path.module}/../apps/SHA256SUMS")) : null
   tags       = { Name = "${var.prefix}-${each.key}" }
-  depends_on = [aws_route.private, aws_route.public, aws_route_table_association.net, aws_iam_role_policy.cert, aws_vpc_security_group_egress_rule.out]
+  depends_on = [aws_route.private, aws_route.public, aws_route_table_association.net, aws_vpc_security_group_egress_rule.out, aws_iam_role_policy_attachment.ssm, aws_iam_role_policy_attachment.migration]
 }
 resource "aws_db_subnet_group" "db" { subnet_ids = [for i in range(2) : aws_subnet.source["db${i}"].id] }
 resource "aws_db_instance" "db" {
@@ -160,10 +153,11 @@ resource "aws_lb_target_group" "site" {
   for_each = local.apps
   vpc_id   = aws_vpc.source.id
   port     = each.value
-  protocol = "HTTPS"
+  protocol = "HTTP"
   health_check {
-    protocol = "HTTPS"
-    path     = "/health.html"
+    protocol = "HTTP"
+    path     = "/${each.key}/health.html"
+    matcher  = "200"
   }
 }
 resource "aws_lb_target_group_attachment" "node" {
@@ -171,33 +165,31 @@ resource "aws_lb_target_group_attachment" "node" {
   target_group_arn = aws_lb_target_group.site[each.value[0]].arn
   target_id        = aws_instance.windows[each.value[1]].id
 }
-resource "aws_lb_listener" "https" {
+resource "aws_lb_listener" "http" {
   load_balancer_arn = aws_lb.edge.arn
-  port              = 443
-  protocol          = "HTTPS"
-  ssl_policy        = "ELBSecurityPolicy-TLS13-1-2-2021-06"
-  certificate_arn   = var.acm_arn
+  port              = 80
+  protocol          = "HTTP"
   default_action {
-    type = "fixed-response"
-    fixed_response {
-      content_type = "text/plain"
-      status_code  = "404"
-    }
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.site["app1"].arn
   }
 }
 resource "aws_lb_listener_rule" "site" {
   for_each     = local.apps
-  listener_arn = aws_lb_listener.https.arn
-  priority     = each.value-8400
+  listener_arn = aws_lb_listener.http.arn
+  priority     = each.value-8000
   action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.site[each.key].arn
   }
   condition {
-    host_header { values = ["${each.key}.${var.domain}"] }
+    path_pattern { values = ["/${each.key}", "/${each.key}/*"] }
   }
 }
 output "alb" { value = aws_lb.edge.dns_name }
+output "aws_app_urls" {
+  value = { for name, port in local.apps : name => "http://${aws_lb.edge.dns_name}/${name}/" }
+}
 output "rds" { value = aws_db_instance.db.address }
 resource "aws_iam_role" "migration" {
   name               = "${var.prefix}-migration"

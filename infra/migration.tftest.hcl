@@ -1,22 +1,32 @@
 mock_provider "aws" {}
 mock_provider "azurerm" {}
 variables {
-  domain                = "example.com"
-  prefix                = "demo-lift-123"
-  key_name              = "test"
-  ami                   = "ami-0123456789abcdef0"
-  sql_password          = "Example-Only-909!"
-  acm_arn               = "arn:aws:acm:us-east-1:123456789012:certificate/00000000-0000-0000-0000-000000000001"
-  pfx_secret_arn        = "arn:aws:secretsmanager:us-east-1:123456789012:secret:example-abcdef"
-  backup_role_arn       = "arn:aws:iam::123456789012:role/backup"
-  vault_id              = "/subscriptions/00000000-0000-0000-0000-000000000001/resourceGroups/demo/providers/Microsoft.KeyVault/vaults/demo"
-  vault_certificate_uri = "https://demo.vault.azure.net/secrets/tls"
+  prefix          = "demo-lift-123"
+  key_name        = "test"
+  ami             = "ami-0123456789abcdef0"
+  sql_password    = "Example-Only-909!"
+  backup_role_arn = "arn:aws:iam::123456789012:role/backup"
 }
 run "source" {
   command = plan
   assert {
     condition     = length(aws_instance.windows) == 2 && length(aws_lb_target_group_attachment.node) == 6 && !aws_db_instance.db.publicly_accessible
     error_message = "Incorrect source topology"
+  }
+}
+run "path_routing" {
+  command = plan
+  assert {
+    condition     = aws_lb_listener.http.port == 80 && aws_lb_listener.http.protocol == "HTTP" && alltrue([for name, tg in aws_lb_target_group.site : tg.protocol == "HTTP" && tg.port == local.apps[name] && tg.health_check[0].path == "/${name}/health.html"])
+    error_message = "Source listener, ports or health paths do not match"
+  }
+  assert {
+    condition     = one(azurerm_application_gateway.edge.frontend_port).port == 80 && one(azurerm_application_gateway.edge.request_routing_rule).rule_type == "PathBasedRouting" && length(one(azurerm_application_gateway.edge.url_path_map).path_rule) == 3 && alltrue([for rule in one(azurerm_application_gateway.edge.url_path_map).path_rule : contains(rule.paths, "/${rule.name}/*") && contains(rule.paths, "/${rule.name}") && rule.backend_http_settings_name == rule.name])
+    error_message = "Azure gateway must map all three application paths"
+  }
+  assert {
+    condition     = alltrue([for probe in azurerm_application_gateway.edge.probe : probe.protocol == "Http" && probe.path == "/${probe.name}/health.html"]) && alltrue([for setting in azurerm_application_gateway.edge.backend_http_settings : setting.protocol == "Http" && setting.port == local.apps[setting.name] && setting.probe_name == setting.name])
+    error_message = "Azure backend settings or probes do not match"
   }
 }
 run "migration" {

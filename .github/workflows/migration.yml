@@ -77,8 +77,8 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           RECEIPT: ${{ inputs.receipt }}
-          ASSET_BUCKET: ${{ vars.ASSET_BUCKET }}
-          STATE_BUCKET: ${{ vars.STATE_BUCKET }}
+          ASSET_BUCKET: ${{ vars.ASSET_BUCKET || 'kantin-migration-webassets-1503772388' }}
+          STATE_BUCKET: ${{ vars.STATE_BUCKET || 'kantin-migration-tfstate-1503772388' }}
           ARM_USE_OIDC: "true"
           ARM_CLIENT_ID: ${{ vars.ARM_CLIENT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.ARM_SUBSCRIPTION_ID }}

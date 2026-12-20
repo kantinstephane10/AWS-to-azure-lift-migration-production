@@ -1,0 +1,9 @@
+# Bootstrap S3
+
+This separate manual workflow uses CloudFormation in us-east-1 so Terraform does not need an existing S3 backend to create its own storage. Protect main and review workflow edits before granting trust.
+
+1. In the intended AWS account open CloudShell. Review and run [authorize.sh](authorize.sh) once with IAM administration access. It checks for the GitHub OIDC provider and creates it only when absent. It creates a dedicated role restricted to this repository's main branch and the named stack and buckets. Both standard and immutable subject formats are listed. Remove the legacy name-only subject if using immutable IDs exclusively. Existing roles are never overwritten.
+2. Under repository Settings → Secrets and variables → Actions → New repository secret, set AWS_BOOTSTRAP_ROLE_ARN to the ARN after the equals sign. No access keys or Azure credentials are required.
+3. Under Actions → Bootstrap S3 → Run workflow choose main. The job creates kantin-migration-storage with termination protection and retention on both buckets. Repeated runs verify existing storage. If creation fails, inspect stack events before recovery. No bucket deletion is automated.
+4. Check the job summary for both bucket names. No STATE_BUCKET or ASSET_BUCKET variable is required unless you intentionally override the defaults. Upload the three unchanged ZIPs under migration/sites/ in kantin-migration-webassets-1503772388. Keep kantin-migration-tfstate-1503772388 private. Wait 15 minutes after first enabling versioning before writing objects. Only objects under migration/plans/ expire automatically.
+5. Configure the separate planning and production identities in the [deployment guide](../docs/deployment.md). The bootstrap role grants no object reads or writes. Remove its trust after provisioning if reruns are unnecessary.

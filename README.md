@@ -39,6 +39,8 @@ The root URL displays links to all three sites. Use trailing slashes on the appl
 
 ## GitHub Actions
 
+[Bootstrap S3](bootstrap/README.md) creates and verifies the private state and web asset buckets ahead of the first PLAN.
+
 Open [Migration](https://github.com/kantinstephane10/AWS-to-azure-lift-migration-production/actions/workflows/migration.yml). GitHub hosts the Ubuntu runners. Pushes to main and pull requests targeting main run **CHECK** without cloud credentials. Select **Run workflow** on main for manual runs.
 
 1. **CHECK** runs formatting, validation, mock plans and offline site fixtures twice.

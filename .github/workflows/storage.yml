@@ -1,0 +1,26 @@
+name: Bootstrap S3
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: bootstrap-migration-storage
+  cancel-in-progress: false
+jobs:
+  buckets:
+    if: github.ref == 'refs/heads/main' && github.repository_id == '1503772388'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Authenticate with the dedicated S3 bootstrap role
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ secrets.AWS_BOOTSTRAP_ROLE_ARN }}
+          mask-aws-account-id: true
+      - name: Create storage and verify security settings
+        run: bash bootstrap/storage.sh

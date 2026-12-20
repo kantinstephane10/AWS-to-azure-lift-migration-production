@@ -28,7 +28,7 @@ Both gateways use URL path rules, so the original path reaches IIS unchanged. Ea
 | StackCraft | /app2/ | 8082 | [Tooplate 2162](https://www.tooplate.com/view/2162-stackcraft) |
 | Compass Travel | /app3/ | 8083 | [Tooplate 2164](https://www.tooplate.com/view/2164-compass) |
 
-The root URL displays links to all three sites. Use trailing slashes on the application URLs for consistent relative asset resolution. The bootstrap downloads the originals from Tooplate and verifies the pinned SHA-256 hashes. Preserve license notices and review the original usage terms. The templates remain static; integration with the SQL database is a separate application release.
+The root URL displays links to all three sites. Use trailing slashes on the application URLs for consistent relative asset resolution. The bootstrap reads the original ZIPs from a private S3 bucket and verifies the pinned SHA-256 hashes. Preserve license notices and review the original usage terms. The templates remain static; integration with the SQL database is a separate application release.
 
 ## Repository
 
@@ -41,7 +41,7 @@ The root URL displays links to all three sites. Use trailing slashes on the appl
 
 Open [Migration](https://github.com/kantinstephane10/AWS-to-azure-lift-migration-production/actions/workflows/migration.yml). GitHub hosts the Ubuntu runners. Pushes to main and pull requests targeting main run **CHECK** without cloud credentials. Select **Run workflow** on main for manual runs.
 
-1. **CHECK** runs formatting, validation, mock plans and website checks twice.
+1. **CHECK** runs formatting, validation, mock plans and offline site fixtures twice.
 2. Follow the [environment and identity setup](docs/deployment.md). **PLAN** writes a sensitive saved plan and a human-readable review to private S3. The run summary gives the review path and receipt.
 3. After reviewing that plan, dispatch **APPLY** on the same commit with its receipt. Approve the protected production environment. The runner verifies the plan checksum before applying and tests the active load balancer twice.
 
@@ -56,7 +56,7 @@ terraform -chdir=infra validate
 terraform -chdir=infra test
 ```
 
-Use a local directory of verified ZIPs as the optional argument to `tests/check.py`. Fresh downloads in this workspace returned HTTP 403, so the archived originals were used for repeat checks; Windows instances must still have access to the upstream downloads. For live acceptance:
+Use a local directory of verified ZIPs as the optional argument to `tests/check.py`. Without an argument, the script uses synthetic archives. PLAN and APPLY require the real ZIPs in private S3. See [asset staging](docs/deployment.md#private-website-archives). For live acceptance:
 
 ```sh
 python3 tests/smoke.py "http://$(terraform -chdir=infra output -raw alb)"

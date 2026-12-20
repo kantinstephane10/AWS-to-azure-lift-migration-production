@@ -5,9 +5,8 @@ import ipaddress
 from pathlib import Path, PurePosixPath
 import re
 import sys
-import tempfile
+import io
 from urllib.parse import urljoin, urlsplit, unquote
-import urllib.request
 import zipfile
 
 SITES = {
@@ -74,6 +73,9 @@ def verify_configuration():
     assert 'Set-Content "$appRoot\\health.html" "OK $app"' in bootstrap
     assert 'Gateway HTTP lab' in bootstrap and '8081-8083' in bootstrap
     assert 'Get-SECSecretValue' not in bootstrap and 'AddSslCertificate' not in bootstrap
+    assert 'Read-S3Object' in bootstrap and 'migration/sites/$zip' in bootstrap
+    assert 'each.value - 8000' in tf and 'each.value-8000' not in tf
+    assert 'tooplate.com/zip-templates/' not in bootstrap
     assert len(bootstrap.encode() + Path("apps/SHA256SUMS").read_bytes()) < 16_384
     print("Verified path rules, backend ports, probes, no DNS/cert resources, and private addressing.")
 
@@ -119,18 +121,29 @@ def main():
         digest, filename = line.split()
         name = filename.removesuffix(".zip")
         app, port = SITES[name]
-        with tempfile.TemporaryDirectory() as tmp:
-            if len(sys.argv) > 1:
-                file = Path(sys.argv[1]) / filename
-            else:
-                file = Path(tmp) / filename
-                urllib.request.urlretrieve("https://www.tooplate.com/zip-templates/" + filename, file)
-            assert hashlib.sha256(file.read_bytes()).hexdigest() == digest
+        assert re.fullmatch("[0-9a-f]{64}", digest), filename
+        if len(sys.argv) == 1:
+            # Exercise the same parser and namespace rules without accessing the network.
+            fixture = io.BytesIO()
+            with zipfile.ZipFile(fixture, "w") as z:
+                z.writestr(name + "/index.html", '<link href="style.css"><img src="image.png"><script src="app.js"></script>')
+                z.writestr(name + "/style.css", 'body{background:url(image.png)}')
+                z.writestr(name + "/image.png", b"fixture")
+                z.writestr(name + "/app.js", "")
+            with zipfile.ZipFile(fixture) as archive:
+                verify_archive(archive, name, app)
+            print(f"Fixture passed for {app}. Real archive verification runs before PLAN and APPLY.")
+        else:
+            file = Path(sys.argv[1]) / filename
+            if hashlib.sha256(file.read_bytes()).hexdigest() != digest:
+                raise ValueError(f"SHA-256 mismatch: {filename}")
             with zipfile.ZipFile(file) as archive:
                 verify_archive(archive, name, app)
             print(f"Verified SHA-256, ZIP integrity and {name} -> {app}:{port}")
-    print("All offline checks passed.")
+    print("All checks passed.")
 
 
 if __name__ == "__main__":
+    if not __debug__:
+        raise RuntimeError("Run without Python optimization")
     main()

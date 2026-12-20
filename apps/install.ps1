@@ -27,7 +27,7 @@ foreach ($line in ($hashes.Trim() -split '\r?\n')) {
   try {
     for ($attempt = 1; $attempt -le 5; $attempt++) {
       try {
-        Invoke-WebRequest -UseBasicParsing "https://www.tooplate.com/zip-templates/$zip" -OutFile $path -TimeoutSec 120
+        Read-S3Object -BucketName '__ASSET_BUCKET__' -Key "migration/sites/$zip" -File $path -Region us-east-1 -ErrorAction Stop | Out-Null
         if ((Get-FileHash $path -Algorithm SHA256).Hash -ne $hash) { throw "Unexpected archive: $zip" }
         break
       } catch {

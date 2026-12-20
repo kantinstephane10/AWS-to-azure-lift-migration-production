@@ -41,7 +41,7 @@ jobs:
             terraform -chdir=infra validate
             terraform -chdir=infra test
           done
-      - name: Check all three templates and test HTTP responses twice
+      - name: Check offline site fixtures and test HTTP responses twice
         if: success() || failure()
         run: |
           for pass in 1 2; do
@@ -77,6 +77,7 @@ jobs:
         env:
           MODE: ${{ inputs.mode }}
           RECEIPT: ${{ inputs.receipt }}
+          ASSET_BUCKET: ${{ vars.ASSET_BUCKET }}
           STATE_BUCKET: ${{ vars.STATE_BUCKET }}
           ARM_USE_OIDC: "true"
           ARM_CLIENT_ID: ${{ vars.ARM_CLIENT_ID }}

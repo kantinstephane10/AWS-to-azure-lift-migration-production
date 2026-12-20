@@ -14,9 +14,19 @@ This root provisions a new AWS source and Azure destination in us-east-1 and Eas
 4. Set environment variables (Settings → Environments → respective environment) `AWS_ROLE_ARN` and `ARM_CLIENT_ID` for each environment. Give planning cloud read access plus the state, locking and plan storage permissions below. Pre-register Azure resource providers. Grant production scoped provisioning rights. Allow a six-hour session on the production AWS role. Hosted jobs have a finite runtime. For a long SQL MI operation inspect state and cloud progress after a timeout before planning again.
 5. Under Settings → Secrets and variables → Actions → Variables create `STATE_BUCKET`, `ARM_TENANT_ID`, and `ARM_SUBSCRIPTION_ID` shared by both environments. Keep the same accounts and subscription for both jobs. No permanent cloud access keys are needed.
 
-Provide STATE_BUCKET for an existing private, encrypted, versioned S3 state bucket in us-east-1. Permit state and lock object operations with least privilege. State contains sensitive SQL material. Block public access and restrict build logs/workspace. Use an existing AWS Backup service role with EC2 backup permissions, a regional EC2 key pair and Windows Server 2022 English Full Base AMI with SSM Agent and EC2Launch v2. Verify the AMI owner and permit required HTTPS egress via NAT for Tooplate, AWS services and migration dependencies.
+Provide STATE_BUCKET for an existing private, encrypted, versioned S3 state bucket in us-east-1. Permit state and lock object operations with least privilege. State contains sensitive SQL material. Block public access and restrict build logs/workspace. Use an existing AWS Backup service role with EC2 backup permissions, a regional EC2 key pair and Windows Server 2022 English Full Base AMI with SSM Agent and EC2Launch v2. Verify the AMI owner and permit required HTTPS egress via NAT for S3, AWS services and migration dependencies.
 
 Give both roles scoped bucket listing, read access to `migration/prod.tfstate` and read/write/delete for its `.tflock`. Allow production to write state. Allow planning to write `migration/plans/*`, production to read plans and write apply errors, and authorized reviewers to read review files. Treat all these objects as secrets. Use bucket default encryption and expire plan objects and noncurrent plan versions after a short review window, e.g. one day. Keep that lifecycle rule off the state prefix.
+
+### Private website archives
+
+CHECK needs no S3 credentials. Before PLAN, create a separate private S3 bucket in us-east-1 with Block Public Access and default SSE-S3 encryption. Use a name without dots. Upload the unmodified files below under `migration/sites/` and set the GitHub repository Actions variable `ASSET_BUCKET` to the bucket name only. Do not place it in MIGRATION_INPUTS or use the Terraform state bucket.
+
+- `2162_stackcraft.zip`
+- `2164_compass.zip`
+- `2165_neon_carbon.zip`
+
+Grant both GitHub roles s3:GetObject on those three object ARNs. Provisioning needs iam:PutRolePolicy for the web instance role. Terraform grants the web role read access to only those three site objects. The Windows AMI must include AWS Tools for PowerShell with Read-S3Object. The deployment checks all ZIP hashes against apps/SHA256SUMS, archive integrity and asset references before plan and apply. IIS verifies each hash again. If an archive changes, review the new contents before intentionally updating the manifest and making a new plan. Never commit vendor archives. Reconfigure existing IIS hosts explicitly if they already booted with older user data.
 
 ## 2. Planning inputs
 
@@ -44,7 +54,7 @@ For implementation behavior, see [AWS listener rules](https://docs.aws.amazon.co
 
 ## 4. Run Migration in Actions
 
-1. Run CHECK. It downloads all three archives twice, checks asset references and path mappings, exercises the local endpoint test harness, and runs Terraform format, validate and mock plans each pass. Stop on failure.
+1. Run CHECK. It checks the manifest, synthetic archive references and path mappings twice, exercises the local endpoint test harness, and runs Terraform format, validate and mock plans each pass. Stop on failure.
 2. Run PLAN. Inspect billing, roles, networks, DB sizing, AZs, outbound dependencies and absence of public VM addresses. Open the private review.txt in S3 using the summary path. If approved, select Run workflow on main, choose APPLY, paste the full PLAN receipt, then approve the production job. A changed commit or checksum requires a fresh PLAN. The Azure backend pool starts empty, and Azure application URLs cannot serve traffic yet.
 3. After apply, GitHub Actions tests AWS live URLs twice, with bounded retries for boot/readiness. The test checks the landing page, three health bodies, an app-specific marker and each local HTML asset. Inspect EC2Launch logs in Fleet Manager and require six healthy ALB target registrations (two per app). Check both instances independently. A live endpoint test alone does not establish both nodes are healthy.
 

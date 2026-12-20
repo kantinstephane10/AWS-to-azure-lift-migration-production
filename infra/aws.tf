@@ -97,6 +97,30 @@ resource "aws_iam_role_policy_attachment" "ssm" {
   policy_arn = "arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore"
 }
 resource "aws_iam_instance_profile" "ssm" { role = aws_iam_role.ssm.name }
+variable "asset_bucket" {
+  type = string
+  validation {
+    condition     = can(regex("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$", var.asset_bucket))
+    error_message = "Use a private S3 bucket name without dots in us-east-1."
+  }
+}
+locals {
+  site_manifest = trimspace(file("${path.module}/../apps/SHA256SUMS"))
+  site_keys     = [for line in split("\n", local.site_manifest) : "migration/sites/${split("  ", trimspace(line))[1]}"]
+  web_bootstrap = replace(replace(file("${path.module}/../apps/install.ps1"), "__HASHES__", local.site_manifest), "__ASSET_BUCKET__", var.asset_bucket)
+}
+resource "aws_iam_role_policy" "sites" {
+  name = "read-site-archives"
+  role = aws_iam_role.ssm.name
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [{
+      Effect   = "Allow"
+      Action   = "s3:GetObject"
+      Resource = [for key in local.site_keys : "arn:aws:s3:::${var.asset_bucket}/${key}"]
+    }]
+  })
+}
 resource "aws_instance" "windows" {
   for_each                    = merge({ web0 = "web0", web1 = "web1" }, var.appliances ? { replica = "migration0", discovery = "migration0" } : {})
   ami                         = var.ami
@@ -121,9 +145,9 @@ resource "aws_instance" "windows" {
       volume_type = "gp3"
     }
   }
-  user_data  = startswith(each.key, "web") ? replace(file("${path.module}/../apps/install.ps1"), "__HASHES__", file("${path.module}/../apps/SHA256SUMS")) : null
+  user_data  = startswith(each.key, "web") ? local.web_bootstrap : null
   tags       = { Name = "${var.prefix}-${each.key}" }
-  depends_on = [aws_route.private, aws_route.public, aws_route_table_association.net, aws_vpc_security_group_egress_rule.out, aws_iam_role_policy_attachment.ssm, aws_iam_role_policy_attachment.migration]
+  depends_on = [aws_iam_role_policy.sites, aws_route.private, aws_route.public, aws_route_table_association.net, aws_vpc_security_group_egress_rule.out, aws_iam_role_policy_attachment.ssm, aws_iam_role_policy_attachment.migration]
 }
 resource "aws_db_subnet_group" "db" { subnet_ids = [for i in range(2) : aws_subnet.source["db${i}"].id] }
 resource "aws_db_instance" "db" {
@@ -177,7 +201,7 @@ resource "aws_lb_listener" "http" {
 resource "aws_lb_listener_rule" "site" {
   for_each     = local.apps
   listener_arn = aws_lb_listener.http.arn
-  priority     = each.value-8000
+  priority     = each.value - 8000
   action {
     type             = "forward"
     target_group_arn = aws_lb_target_group.site[each.key].arn

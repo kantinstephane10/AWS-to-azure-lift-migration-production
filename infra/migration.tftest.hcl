@@ -1,6 +1,7 @@
 mock_provider "aws" {}
 mock_provider "azurerm" {}
 variables {
+  asset_bucket    = "test-site-assets"
   prefix          = "demo-lift-123"
   key_name        = "test"
   ami             = "ami-0123456789abcdef0"
@@ -15,6 +16,10 @@ run "source" {
   }
 }
 run "path_routing" {
+  assert {
+    condition     = alltrue([for name, rule in aws_lb_listener_rule.site : rule.priority == local.apps[name] - 8000]) && length(local.site_keys) == 3
+    error_message = "Verify ALB priorities and private site manifest."
+  }
   command = plan
   assert {
     condition     = aws_lb_listener.http.port == 80 && aws_lb_listener.http.protocol == "HTTP" && alltrue([for name, tg in aws_lb_target_group.site : tg.protocol == "HTTP" && tg.port == local.apps[name] && tg.health_check[0].path == "/${name}/health.html"])

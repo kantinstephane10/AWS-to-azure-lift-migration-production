@@ -1,0 +1,90 @@
+name: Migration
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Operation
+        type: choice
+        options: [CHECK, PLAN, APPLY]
+        default: CHECK
+        required: true
+      receipt:
+        description: "APPLY only — paste the reviewed PLAN receipt"
+        type: string
+        required: false
+
+permissions:
+  contents: read
+env:
+  TF_IN_AUTOMATION: "true"
+  TF_INPUT: "false"
+  CHECKPOINT_DISABLE: "1"
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: bash ci/terraform.sh
+      - run: terraform -chdir=infra init -backend=false -lockfile=readonly
+      - name: Validate twice with mock providers
+        run: |
+          for pass in 1 2; do
+            terraform -chdir=infra fmt -check -recursive
+            terraform -chdir=infra validate
+            terraform -chdir=infra test
+          done
+      - name: Check all three templates and test HTTP responses twice
+        if: success() || failure()
+        run: |
+          for pass in 1 2; do
+            python3 -m unittest discover -s tests -p 'test_*.py'
+            python3 tests/check.py
+          done
+
+  cloud:
+    needs: check
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.mode == 'PLAN' || inputs.mode == 'APPLY')
+    environment: ${{ inputs.mode == 'APPLY' && 'production' || 'planning' }}
+    concurrency:
+      group: migration-prod-state
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: bash ci/terraform.sh
+      - name: Authenticate to AWS with OIDC
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6
+        with:
+          aws-region: us-east-1
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-duration-seconds: ${{ inputs.mode == 'APPLY' && 21600 || 3600 }}
+          mask-aws-account-id: true
+      - name: Run selected operation with private plan storage
+        env:
+          MODE: ${{ inputs.mode }}
+          RECEIPT: ${{ inputs.receipt }}
+          STATE_BUCKET: ${{ vars.STATE_BUCKET }}
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ vars.ARM_CLIENT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.ARM_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ vars.ARM_TENANT_ID }}
+          CONFIG_JSON: ${{ vars.MIGRATION_INPUTS }}
+          TF_VAR_sql_password: ${{ secrets.SQL_PASSWORD }}
+        run: bash ci/cloud.sh
+      - name: Test active endpoints twice
+        if: success() && inputs.mode == 'APPLY'
+        run: bash ci/smoke.sh

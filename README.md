@@ -37,13 +37,13 @@ The root URL displays links to all three sites. Use trailing slashes on the appl
 - `tests/` — Static configuration and asset checks, endpoint test harness, live HTTP checks.
 - `docs/deployment.md` — Prerequisites, migration, cutover and rollback.
 
-## Run with Jenkins
+## GitHub Actions
 
-1. Read the [deployment guide](docs/deployment.md). Configure a trusted multibranch job and the required credentials.
-2. Run **CHECK** to download assets, check the route contract, run test harnesses, validate provider schemas and run Terraform mock plans twice.
-3. Run **PLAN** to review proposed resources, cost and any replacements.
-4. Run **APPLY** only on the reviewed main branch. Jenkins requires approval, applies the saved plan, and checks the corresponding live endpoint twice. The Azure test is deferred until both target VMs are registered.
-5. Rehearse server and SQL migration, validate backend health and compare the data. Switch the published application links from AWS to Azure.
+Open [Migration](https://github.com/kantinstephane10/AWS-to-azure-lift-migration-production/actions/workflows/migration.yml). GitHub hosts the Ubuntu runners. Pushes to main and pull requests targeting main run **CHECK** without cloud credentials. Select **Run workflow** on main for manual runs.
+
+1. **CHECK** runs formatting, validation, mock plans and website checks twice.
+2. Follow the [environment and identity setup](docs/deployment.md). **PLAN** writes a sensitive saved plan and a human-readable review to private S3. The run summary gives the review path and receipt.
+3. After reviewing that plan, dispatch **APPLY** on the same commit with its receipt. Approve the protected production environment. The runner verifies the plan checksum before applying and tests the active load balancer twice.
 
 ## Local validation
 
@@ -56,7 +56,7 @@ terraform -chdir=infra validate
 terraform -chdir=infra test
 ```
 
-Use a local directory of verified ZIPs as the optional argument to `tests/check.py`, or set `TOOPLATE_CACHE_DIR` on the trusted Jenkins agent. Fresh downloads in this workspace returned HTTP 403, so the archived originals were used for repeat checks; Windows instances must still have access to the upstream downloads. For live acceptance:
+Use a local directory of verified ZIPs as the optional argument to `tests/check.py`. Fresh downloads in this workspace returned HTTP 403, so the archived originals were used for repeat checks; Windows instances must still have access to the upstream downloads. For live acceptance:
 
 ```sh
 python3 tests/smoke.py "http://$(terraform -chdir=infra output -raw alb)"
@@ -66,4 +66,4 @@ terraform -chdir=infra output aws_app_urls
 terraform -chdir=infra output azure_app_urls
 ```
 
-**Validation status:** Pinned provider initialization succeeded, formatting and static checks were run twice, and the local HTTP harness checked correct routes and rejected wrong content/missing assets. This build environment still blocks the Unix sockets required by the provider plugins. Provider validation and mock plans must pass in Jenkins before applying. A real cloud plan, Windows bootstrap, live routing, database migration and failover remain unverified.
+See the Actions run for the validation status of each revision. Mock plans and static site checks cannot establish live cloud readiness, SQL migration or failover.

@@ -6,26 +6,27 @@ This root provisions a new AWS source and Azure destination in us-east-1 and Eas
 
 **HTTP-only static lab.** Do not send sensitive data over the app endpoints. AWS ALB port 80 and Azure Application Gateway port 80 are public. Web and migration VMs remain private, and the database endpoints remain private. In a restricted environment, limit authorized clients via an approved AWS security group and Azure WAF/NSG configuration. For a real production workload, arrange valid trusted HTTPS, access controls and application authentication before exposing it. No DNS zone, registered domain, ACM certificate, PFX or Key Vault certificate prerequisite is needed to demonstrate the lab. The cloud platforms' built-in DNS resolution remains necessary for service endpoints and the generated ALB hostname.
 
-Use an existing trusted Jenkins controller with Pipeline, Git and Credentials Binding. Configure a multibranch Pipeline from this repository's Jenkinsfile. Restrict the cloud-enabled agent and job to reviewed main commits only. Never expose credentials to arbitrary pull request builds. Create a dedicated Linux agent labeled terraform-linux with Git, Terraform 1.11.4, Python 3.10+ without optimization, outbound HTTPS and loopback TCP for tests. Use short-lived AWS role credentials and an Azure workload identity with ARM_SUBSCRIPTION_ID, ARM_TENANT_ID, ARM_CLIENT_ID and the applicable OIDC configuration. Grant scoped infrastructure permissions and configure Jenkins group migration-approvers.
+## GitHub Actions setup
+
+1. Enable Actions and protect main against unreviewed changes, particularly workflow edits. No local runner is needed. Run CHECK before configuring cloud access.
+2. In Settings → Environments create `planning` and `production`. Limit each to the main branch, exclude tags and configure required reviewers on production before trusting either environment. Use an independent reviewer for production. Environment protection must be configured in Settings. YAML alone cannot require reviewers.
+3. Set up [AWS federation](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws) and [Azure federation](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-azure). Use issuer `https://token.actions.githubusercontent.com`, audience `sts.amazonaws.com` for AWS and `api://AzureADTokenExchange` for Azure. Restrict each trust to the exact environment subject. For default name-based subjects use `repo:kantinstephane10/AWS-to-azure-lift-migration-production:environment:planning` or the same ending in `:production`. Verify your repository's actual subject format before configuring trust, including any immutable IDs. Never trust arbitrary branches or forks.
+4. Set environment variables (Settings → Environments → respective environment) `AWS_ROLE_ARN` and `ARM_CLIENT_ID` for each environment. Give planning cloud read access plus the state, locking and plan storage permissions below. Pre-register Azure resource providers. Grant production scoped provisioning rights. Allow a six-hour session on the production AWS role. Hosted jobs have a finite runtime. For a long SQL MI operation inspect state and cloud progress after a timeout before planning again.
+5. Under Settings → Secrets and variables → Actions → Variables create `STATE_BUCKET`, `ARM_TENANT_ID`, and `ARM_SUBSCRIPTION_ID` shared by both environments. Keep the same accounts and subscription for both jobs. No permanent cloud access keys are needed.
 
 Provide STATE_BUCKET for an existing private, encrypted, versioned S3 state bucket in us-east-1. Permit state and lock object operations with least privilege. State contains sensitive SQL material. Block public access and restrict build logs/workspace. Use an existing AWS Backup service role with EC2 backup permissions, a regional EC2 key pair and Windows Server 2022 English Full Base AMI with SSM Agent and EC2Launch v2. Verify the AMI owner and permit required HTTPS egress via NAT for Tooplate, AWS services and migration dependencies.
 
-## 2. Jenkins secret file
+Give both roles scoped bucket listing, read access to `migration/prod.tfstate` and read/write/delete for its `.tflock`. Allow production to write state. Allow planning to write `migration/plans/*`, production to read plans and write apply errors, and authorized reviewers to read review files. Treat all these objects as secrets. Use bucket default encryption and expire plan objects and noncurrent plan versions after a short review window, e.g. one day. Keep that lifecycle rule off the state prefix.
 
-Create Jenkins file credential migration-inputs with HCL content. Replace the examples privately. Never commit this file. No custom domain or certificate variables are used.
+## 2. Planning inputs
 
-```hcl
-prefix = "unique-lift01"
-ami = "ami-REPLACE"
-key_name = "existing-key"
-backup_role_arn = "REPLACE"
-sql_password = "REPLACE"
-appliances = false
-backends = []
-migrated_vm_ids = {}
+In Settings → Environments → planning add environment secret `SQL_PASSWORD` and environment variable `MIGRATION_INPUTS` with this JSON after replacing placeholders.
+
+```json
+{"prefix":"unique-lift01","ami":"ami-REPLACE","key_name":"existing-key","backup_role_arn":"REPLACE","appliances":false,"backends":[],"migrated_vm_ids":{}}
 ```
 
-Choose a globally unique lowercase prefix and a compliant unique SQL administrator password; preserve the secret in an approved vault. If reusing a previous credential file, remove domain, acm_arn, pfx_secret_arn, vault_id and vault_certificate_uri. Do not remove unrelated resources outside this Terraform project's ownership.
+Keep the SQL password out of JSON. Choose a unique lowercase prefix. Never publish the plan, logs or state. Regenerate the plan after changing inputs, rotating credentials or switching commits.
 
 ## 3. Expected URL and routing contract
 
@@ -41,11 +42,11 @@ AWS: an HTTP ALB listener forwards to the two private instances on the appropria
 
 For implementation behavior, see [AWS listener rules](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/listener-rules.html) and [Microsoft URL path routing](https://learn.microsoft.com/en-us/azure/application-gateway/url-route-overview).
 
-## 4. Execute Jenkins
+## 4. Run Migration in Actions
 
-1. Run CHECK. It downloads all three archives twice (or reads them from the trusted agent directory set in `TOOPLATE_CACHE_DIR`), checks asset references and path mappings, exercises the local endpoint test harness, and runs Terraform format, validate and mock plans each pass. Stop on failure.
-2. Run PLAN. Inspect billing, roles, networks, DB sizing, AZs, outbound dependencies and absence of public VM addresses. Approve APPLY only for the reviewed plan. The Azure backend pool starts empty, and Azure application URLs cannot serve traffic yet.
-3. After apply, Jenkins tests AWS live URLs twice, with bounded retries for boot/readiness. The test checks the landing page, three health bodies, an app-specific marker and each local HTML asset. Inspect EC2Launch logs in Fleet Manager and require six healthy ALB target registrations (two per app). Check both instances independently. A live endpoint test alone does not establish both nodes are healthy.
+1. Run CHECK. It downloads all three archives twice, checks asset references and path mappings, exercises the local endpoint test harness, and runs Terraform format, validate and mock plans each pass. Stop on failure.
+2. Run PLAN. Inspect billing, roles, networks, DB sizing, AZs, outbound dependencies and absence of public VM addresses. Open the private review.txt in S3 using the summary path. If approved, select Run workflow on main, choose APPLY, paste the full PLAN receipt, then approve the production job. A changed commit or checksum requires a fresh PLAN. The Azure backend pool starts empty, and Azure application URLs cannot serve traffic yet.
+3. After apply, GitHub Actions tests AWS live URLs twice, with bounded retries for boot/readiness. The test checks the landing page, three health bodies, an app-specific marker and each local HTML asset. Inspect EC2Launch logs in Fleet Manager and require six healthy ALB target registrations (two per app). Check both instances independently. A live endpoint test alone does not establish both nodes are healthy.
 
 ```sh
 terraform -chdir=infra output aws_app_urls
@@ -55,7 +56,7 @@ python3 tests/smoke.py "http://$(terraform -chdir=infra output -raw alb)"
 4. Enable appliances and re-plan when ready. Register discovery and replication separately via [Microsoft's AWS migration guide](https://learn.microsoft.com/en-us/azure/migrate/tutorial-migrate-aws-virtual-machines). Configure scoped guest WinRM, initialize the replication cache disk and install Mobility Service. Preserve DHCP. Use the isolated test subnet for rehearsal, providing temporary restricted management access and test database connectivity separately. Do not connect cloned writers to production.
 5. Prepare native SQL backup staging, IAM/option group, secure transfer, Blob storage and restore credentials separately. Rehearse [RDS export](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/SQLServer.Procedural.Importing.Native.Using.html) and [MI restore](https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/restore-sample-database-quickstart). Verify integrity, user mapping and application reads. The frontend websites are static, so real SQL-backed functionality requires separate integration. Configure alert destinations, patch schedules and backup/restore tests.
 6. Freeze source writes if there are any, take a final backup, restore and reconcile the data. Migrate both original Windows servers into Azure subnet web across separate zones with private IPs only. Confirm IIS folder layout and HTTP ports survived replication. Update future database-backed application settings to the private MI hostname. Supply backends as two actual Azure web private IPs and migrated_vm_ids as a map of web01 and web02 to full VM resource IDs. Review plan then apply to register targets and start backup protection.
-7. Jenkins tests Azure live URLs twice when both backends are registered. Check six healthy gateway backend/setting combinations in the portal; test each app independently and repeat while one server is stopped at a time. If the source is quiesced, do not require its endpoint to respond after cutover.
+7. GitHub Actions tests Azure live URLs twice when both backends are registered. Check six healthy gateway backend/setting combinations in the portal; test each app independently and repeat while one server is stopped at a time. If the source is quiesced, do not require its endpoint to respond after cutover.
 
 ```sh
 terraform -chdir=infra output azure_app_urls
@@ -68,4 +69,4 @@ There is no DNS record to modify. After successful acceptance, publish the new g
 
 Before Azure accepts any writes, isolate Azure and restore healthy AWS targets and their original links if needed. After Azure accepts writes, freeze both environments and reconcile/replicate the data back using an approved plan before restoring AWS. Keep source quiesced and recoverable and retain backups until acceptance. A blanket destroy is unsafe. Plan decommissioning separately.
 
-Jenkins installation, identities, Azure Migrate registration, test connectivity, SQL backup/transfer/restore, application SQL integration and actual cutover remain operator-managed. This pipeline does not execute those operations. Verify the plan and test results before provisioning or representing this lab as production-ready.
+Cloud identity setup, Azure Migrate registration, test connectivity, SQL backup/transfer/restore, application SQL integration and actual cutover remain operator-managed. This pipeline does not execute those operations. Verify the plan and test results before provisioning or representing this lab as production-ready.
